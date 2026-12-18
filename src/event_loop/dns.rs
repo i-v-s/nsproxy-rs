@@ -69,13 +69,13 @@ impl DnsInterceptor {
     /// Recover the original domain for fake IPs, otherwise retain the numeric
     /// destination used by the namespace application.
     pub(super) fn target_for(&self, addr: std::net::Ipv4Addr, port: u16) -> ProxyTarget {
-        if self.fake_dns.is_fake_ip(addr)
-            && let Some(domain) = self.fake_dns.lookup(addr)
-        {
-            return ProxyTarget::Domain {
-                host: domain.to_string(),
-                port,
-            };
+        if self.fake_dns.is_fake_ip(addr) {
+            if let Some(domain) = self.fake_dns.lookup(addr) {
+                return ProxyTarget::Domain {
+                    host: domain.to_string(),
+                    port,
+                };
+            }
         }
 
         ProxyTarget::Ip {

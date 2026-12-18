@@ -35,14 +35,19 @@ pub fn recv_fd(sock: RawFd) -> Result<RawFd> {
     let space = nix::sys::socket::cmsg_space::<[RawFd; 1]>();
     let mut cmsg_buf = vec![0u8; space];
 
-    let msg = recvmsg::<UnixAddr>(sock, &mut iov, Some(&mut cmsg_buf), MsgFlags::empty())
-        .context("recvmsg (recv_fd)")?;
+    let msg = recvmsg::<UnixAddr>(
+        sock,
+        &mut iov,
+        Some(&mut cmsg_buf),
+        MsgFlags::MSG_CMSG_CLOEXEC,
+    )
+    .context("recvmsg (recv_fd)")?;
 
     for cmsg in msg.cmsgs()? {
-        if let ControlMessageOwned::ScmRights(fds) = cmsg
-            && let Some(&fd) = fds.first()
-        {
-            return Ok(fd);
+        if let ControlMessageOwned::ScmRights(fds) = cmsg {
+            if let Some(&fd) = fds.first() {
+                return Ok(fd);
+            }
         }
     }
 

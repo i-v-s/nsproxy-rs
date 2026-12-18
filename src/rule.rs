@@ -119,16 +119,16 @@ impl RuleMatcher {
             let full_spec = full_spec.as_ref();
             let (match_spec, proxy_spec) = full_spec
                 .split_once('=')
-                .with_context(|| format!("rule '{full_spec}' must use '<match>=<proxy>'"))?;
+                .context("rule must use '<match>=<proxy>'")?;
             if match_spec.is_empty() {
-                bail!("rule '{full_spec}': empty match");
+                bail!("rule has empty match");
             }
             if proxy_spec.is_empty() {
-                bail!("rule '{full_spec}': empty proxy");
+                bail!("rule '{match_spec}': empty proxy");
             }
 
             let proxy = ProxyConfig::parse(proxy_spec)
-                .with_context(|| format!("rule '{full_spec}': invalid proxy"))?;
+                .with_context(|| format!("rule '{match_spec}': invalid proxy"))?;
             let action = MatchAction { proxy };
 
             match RuleMatch::parse(match_spec)? {

@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(32);
 
 /// A fully parsed outbound route.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum ProxyConfig {
     Direct,
     Socks5 {
@@ -26,6 +26,24 @@ pub enum ProxyConfig {
         addr: String,
         auth: Option<(String, String)>,
     },
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Socks5 { addr, auth } => f
+                .debug_struct("Socks5")
+                .field("addr", addr)
+                .field("auth", &auth.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Http { addr, auth } => f
+                .debug_struct("Http")
+                .field("addr", addr)
+                .field("auth", &auth.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 impl ProxyConfig {
@@ -236,6 +254,20 @@ mod config_tests {
         assert!(ProxyConfig::parse("").is_err());
         assert!(ProxyConfig::parse("ftp://127.0.0.1:21").is_err());
         assert!(ProxyConfig::parse("socks5://not-an-address").is_err());
+    }
+
+    #[test]
+    fn debug_redacts_proxy_credentials() {
+        for url in [
+            "http://alice:supersecret@127.0.0.1:8080",
+            "socks5://bob:topsecret@127.0.0.1:1080",
+        ] {
+            let cfg = ProxyConfig::parse(url).unwrap();
+            let rendered = format!("{cfg:?}");
+            assert!(!rendered.contains("supersecret"), "{rendered}");
+            assert!(!rendered.contains("topsecret"), "{rendered}");
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+        }
     }
 
     #[test]

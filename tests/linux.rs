@@ -354,3 +354,93 @@ assert s.recv(1) == b'!'
     assert!(managed.wait().success());
     managed.descendants.clear();
 }
+
+#[test]
+#[ignore = "requires Linux namespaces and /dev/net/tun"]
+fn runs_without_etc_nsswitch_conf() {
+    let mut command = Command::new("unshare");
+    command.args([
+        "-Urm",
+        "sh",
+        "-c",
+        "mount -t tmpfs tmpfs /etc && touch /etc/resolv.conf /etc/bind-dst && printf '127.0.0.1 localhost\\n' > /etc/hosts && printf 'bound\\n' > /etc/bind-src && exec \"$@\"",
+        "nsproxy-test",
+        env!("CARGO_BIN_EXE_nsproxy"),
+        "-x",
+        "direct",
+        "-b",
+        "/etc/bind-src:/etc/bind-dst",
+        "sh",
+        "-c",
+        "test ! -e /etc/nsswitch.conf && cat /etc/bind-dst && cat /etc/resolv.conf",
+    ]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "bound\nnameserver 172.23.255.254\n"
+    );
+}
+
+#[test]
+#[ignore = "requires Linux namespaces and /dev/net/tun"]
+fn bind_mount_into_ssh_config_d_survives_tmpfs() {
+    let mut command = Command::new("unshare");
+    command.args([
+        "-Urm",
+        "sh",
+        "-c",
+        "mount -t tmpfs tmpfs /etc && touch /etc/resolv.conf /etc/nsswitch.conf && mkdir -p /etc/ssh/ssh_config.d && printf 'orig\\n' > /etc/ssh/ssh_config.d/custom.conf && printf 'override\\n' > /tmp/nsproxy-ssh-src.conf && exec \"$@\"",
+        "nsproxy-test",
+        env!("CARGO_BIN_EXE_nsproxy"),
+        "-x",
+        "direct",
+        "-b",
+        "/tmp/nsproxy-ssh-src.conf:/etc/ssh/ssh_config.d/custom.conf",
+        "cat",
+        "/etc/ssh/ssh_config.d/custom.conf",
+    ]);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "override\n");
+}
+
+#[test]
+#[ignore = "requires Linux namespaces, /dev/net/tun, and Python 3"]
+fn adopted_descendant_during_grace_receives_sigterm() {
+    let mut managed = ManagedChild::spawn(
+        r#"
+import os, signal, subprocess, sys, time
+def on_term(_signum, _frame):
+    r_fd, w_fd = os.pipe()
+    subprocess.Popen(
+        [
+            sys.executable, "-u", "-c",
+            "import os, signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: (print('CHILD_SIGTERM', flush=True), sys.exit(0)))\nw = int(sys.argv[1])\nos.write(w, b'ready\\n')\nos.close(w)\ntime.sleep(10)\n",
+            str(w_fd),
+        ],
+        pass_fds=(w_fd,),
+    )
+    os.close(w_fd)
+    with os.fdopen(r_fd, "rb") as ready:
+        ready.readline()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+print(os.getppid(), os.getpid(), flush=True)
+time.sleep(10)
+"#,
+    );
+    managed.read_process_ids();
+    kill(Pid::from_raw(managed.child.id() as i32), Signal::SIGTERM).unwrap();
+    assert_eq!(managed.read_line(), "CHILD_SIGTERM");
+    assert!(managed.wait().success());
+    managed.descendants.clear();
+}

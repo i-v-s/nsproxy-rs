@@ -55,13 +55,19 @@ pub fn parse_bind_mounts(specs: &[String], cwd: &Path) -> Result<Vec<BindMount>>
         return Ok(Vec::new());
     }
 
-    let internal_targets = INTERNAL_BIND_TARGETS
-        .iter()
-        .map(Path::new)
-        .map(std::fs::symlink_metadata)
-        .map(|metadata| metadata.map(|metadata| (metadata.dev(), metadata.ino())))
-        .collect::<std::io::Result<HashSet<_>>>()
-        .context("inspect internal bind-mount targets")?;
+    let mut internal_targets = HashSet::new();
+    for path in INTERNAL_BIND_TARGETS {
+        match std::fs::symlink_metadata(Path::new(path)) {
+            Ok(metadata) => {
+                internal_targets.insert((metadata.dev(), metadata.ino()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect internal bind-mount target {path}"));
+            }
+        }
+    }
     let mut targets = HashSet::new();
     let mut mounts = Vec::with_capacity(specs.len());
 
@@ -196,8 +202,9 @@ pub fn write_id_maps(child_pid: u32, uid: u32, gid: u32) -> Result<()> {
 
 // ── Mount namespace + resolv.conf ────────────────────────────────────────────
 
-/// Create a private mount namespace and bind-mount custom `resolv.conf` and
-/// `nsswitch.conf` to force DNS through our fake resolver.
+/// Create a private mount namespace, bind-mount custom `resolv.conf` (and
+/// `nsswitch.conf` when present on the host) to force DNS through our fake
+/// resolver, mask `/etc/ssh/ssh_config.d`, and apply user `-b` bind mounts.
 pub fn setup_mount_namespace(bind_mounts: &[BindMount]) -> Result<()> {
     unshare(CloneFlags::CLONE_NEWNS).context("unshare(CLONE_NEWNS)")?;
 
@@ -216,39 +223,122 @@ pub fn setup_mount_namespace(bind_mounts: &[BindMount]) -> Result<()> {
     let resolv_conf = format!("nameserver {}\n", DNS_ADDR);
     bind_mount_tmpfile(&resolv_conf, "/etc/resolv.conf").context("bind-mount resolv.conf")?;
 
-    bind_mount_tmpfile("hosts: files dns\n", "/etc/nsswitch.conf")
-        .context("bind-mount nsswitch.conf")?;
-
-    for bind in bind_mounts {
-        bind_mount_nofollow(bind)?;
-        tracing::debug!(source = ?bind.source, target = ?bind.target, "file bind-mounted");
+    match std::fs::symlink_metadata("/etc/nsswitch.conf") {
+        Ok(_) => {
+            bind_mount_tmpfile("hosts: files dns\n", "/etc/nsswitch.conf")
+                .context("bind-mount nsswitch.conf")?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("skipping /etc/nsswitch.conf bind mount: target not present");
+        }
+        Err(error) => {
+            return Err(error).context("inspect /etc/nsswitch.conf");
+        }
     }
 
     // WORKAROUND: ssh complains about "Bad owner or permissions" on config files
     // because inside the user namespace, file owners map to nobody (65534).
-    // Mount a tmpfs over ssh_config.d to hide the problematic files.
-    let _ = nix::mount::mount(
+    // Mount a tmpfs over ssh_config.d before user bind mounts so explicit `-b`
+    // mounts into that directory are not shadowed.
+    let ssh_config_d = Path::new("/etc/ssh/ssh_config.d");
+    let canonical_ssh_d = std::fs::canonicalize(ssh_config_d).ok();
+
+    // Pre-open only bind-mount sources that live under /etc/ssh/ssh_config.d
+    // and are not overwritten by an earlier `-b` in the same list, so original
+    // files remain reachable after tmpfs masks that directory while chained
+    // `-b` mounts keep their sequential semantics.
+    let mut overwritten_ssh_targets = std::collections::HashSet::new();
+    let mut prepared_binds = Vec::with_capacity(bind_mounts.len());
+    for bind in bind_mounts {
+        let resolved_source =
+            resolve_parent_path(&bind.source).unwrap_or_else(|| bind.source.clone());
+        let resolved_target =
+            resolve_parent_path(&bind.target).unwrap_or_else(|| bind.target.clone());
+        let target_rel = canonical_ssh_d
+            .as_deref()
+            .and_then(|dir| resolved_target.strip_prefix(dir).ok().map(Path::to_path_buf));
+        let source_under_ssh_d = canonical_ssh_d
+            .as_deref()
+            .is_some_and(|dir| resolved_source.strip_prefix(dir).is_ok());
+        let preopened_fd = if source_under_ssh_d
+            && !overwritten_ssh_targets.contains(&resolved_source)
+        {
+            Some(open_bind_source(&resolved_source)?)
+        } else {
+            None
+        };
+        if target_rel.is_some() {
+            overwritten_ssh_targets.insert(resolved_target.clone());
+        }
+        prepared_binds.push((resolved_source, resolved_target, preopened_fd, target_rel));
+    }
+
+    let ssh_tmpfs_mounted = nix::mount::mount(
         Some("tmpfs"),
-        "/etc/ssh/ssh_config.d",
+        ssh_config_d,
         Some("tmpfs"),
         nix::mount::MsFlags::empty(),
         None::<&str>,
-    );
+    )
+    .is_ok();
+
+    for (source, target, preopened_fd, target_rel) in prepared_binds {
+        let mount_fd = match preopened_fd {
+            Some(fd) => fd,
+            None => open_bind_source(&source)?,
+        };
+        if ssh_tmpfs_mounted {
+            if let (Some(ssh_dir), Some(rel)) = (canonical_ssh_d.as_deref(), target_rel) {
+                ensure_mount_placeholder(&ssh_dir.join(rel))?;
+            }
+        }
+        attach_bind_mount(&source, &target, mount_fd)?;
+        tracing::debug!(source = ?source, target = ?target, "file bind-mounted");
+    }
 
     tracing::debug!("mount namespace set up; DNS → {}", DNS_ADDR);
     Ok(())
 }
 
-/// Bind-mount the directly named source object over the directly named target
-/// object. The new mount API lets both pathname lookups stop at a final
-/// symlink instead of following it as the classic `mount(2)` API does.
-fn bind_mount_nofollow(bind: &BindMount) -> Result<()> {
-    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+/// Canonicalize `path`'s parent directory while preserving its final component
+/// (including dangling symlinks).
+fn resolve_parent_path(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    let parent = path.parent()?;
+    let canonical_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canonical_parent.join(file_name))
+}
 
-    let source = CString::new(bind.source.as_os_str().as_bytes())
-        .with_context(|| format!("bind mount source {:?} contains a NUL byte", bind.source))?;
-    let target = CString::new(bind.target.as_os_str().as_bytes())
-        .with_context(|| format!("bind mount target {:?} contains a NUL byte", bind.target))?;
+/// If `path`'s parent directory resolves to `canonical_dir` (or a subdirectory
+/// of it), return the relative path from `canonical_dir` to `path` while
+/// preserving the final path component (including dangling symlinks).
+#[cfg(test)]
+fn relative_under_dir(path: &Path, canonical_dir: &Path) -> Option<PathBuf> {
+    let resolved = resolve_parent_path(path)?;
+    resolved.strip_prefix(canonical_dir).ok().map(Path::to_path_buf)
+}
+
+/// Create an empty placeholder file (and any missing parent directories) inside
+/// the masked `/etc/ssh/ssh_config.d` tmpfs so `SYS_move_mount` has a target.
+fn ensure_mount_placeholder(target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create placeholder parent {:?}", parent))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(target)
+        .with_context(|| format!("create placeholder file {:?}", target))?;
+    Ok(())
+}
+
+/// Open the directly named source object via the new mount API (`open_tree`),
+/// stopping at a final symlink instead of following it.
+fn open_bind_source(source_path: &Path) -> Result<OwnedFd> {
+    let source = CString::new(source_path.as_os_str().as_bytes())
+        .with_context(|| format!("bind mount source {:?} contains a NUL byte", source_path))?;
 
     let open_tree_flags =
         libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | libc::AT_SYMLINK_NOFOLLOW as libc::c_uint;
@@ -270,10 +360,17 @@ fn bind_mount_nofollow(bind: &BindMount) -> Result<()> {
             );
         }
         return Err(error)
-            .with_context(|| format!("open bind-mount source object {:?}", bind.source));
+            .with_context(|| format!("open bind-mount source object {:?}", source_path));
     }
     // SAFETY: a successful `open_tree` returns a new owned file descriptor.
-    let mount_fd = unsafe { OwnedFd::from_raw_fd(mount_fd as RawFd) };
+    Ok(unsafe { OwnedFd::from_raw_fd(mount_fd as RawFd) })
+}
+
+fn attach_bind_mount(source_path: &Path, target_path: &Path, mount_fd: OwnedFd) -> Result<()> {
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+
+    let target = CString::new(target_path.as_os_str().as_bytes())
+        .with_context(|| format!("bind mount target {:?} contains a NUL byte", target_path))?;
 
     // Do not pass MOVE_MOUNT_T_SYMLINKS: the target lookup must stop at the
     // directly named symlink object. The empty source path addresses the
@@ -299,7 +396,7 @@ fn bind_mount_nofollow(bind: &BindMount) -> Result<()> {
         return Err(error).with_context(|| {
             format!(
                 "attach bind-mount source {:?} over target {:?}",
-                bind.source, bind.target
+                source_path, target_path
             )
         });
     }
@@ -788,5 +885,37 @@ mod bind_mount_tests {
 
         let internal = "source-one:/etc/resolv.conf".to_owned();
         assert!(parse_bind_mounts(&[internal], &temp.0).is_err());
+    }
+
+    #[test]
+    fn ensure_mount_placeholder_creates_nested_file() {
+        let temp = TempDir::new();
+        let nested_file = temp.0.join("ssh_config.d/sub/custom.conf");
+        ensure_mount_placeholder(&nested_file).unwrap();
+        assert!(nested_file.is_file());
+    }
+
+    #[test]
+    fn relative_under_dir_handles_dotdot_and_symlinks() {
+        let temp = TempDir::new();
+        let ssh_d = temp.0.join("ssh_config.d");
+        fs::create_dir(&ssh_d).unwrap();
+        let canonical_ssh_d = fs::canonicalize(&ssh_d).unwrap();
+        let link_d = temp.symlink("ssh_config.d", "ssh_link");
+
+        let direct = ssh_d.join("custom.conf");
+        assert_eq!(
+            relative_under_dir(&direct, &canonical_ssh_d),
+            Some(PathBuf::from("custom.conf"))
+        );
+
+        let via_symlink = link_d.join("dangling.conf");
+        assert_eq!(
+            relative_under_dir(&via_symlink, &canonical_ssh_d),
+            Some(PathBuf::from("dangling.conf"))
+        );
+
+        let escaped = ssh_d.join("../outside.conf");
+        assert_eq!(relative_under_dir(&escaped, &canonical_ssh_d), None);
     }
 }

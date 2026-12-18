@@ -8,7 +8,7 @@
 /// target.  No extra dependencies — base64 encoding is inlined.
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use super::{ProxyConnector, ProxyStream, ProxyTarget};
@@ -44,11 +44,47 @@ impl ProxyConnector for HttpConnector {
 
 // ── Implementation ────────────────────────────────────────────────────────────
 
+const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+const MAX_RESPONSE_HEADER_LINES: usize = 100;
+
+fn validate_connect_target(target: &ProxyTarget) -> Result<()> {
+    if let ProxyTarget::Domain { host, .. } = target {
+        if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            bail!("HTTP CONNECT: invalid target host {:?}", host);
+        }
+    }
+    Ok(())
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    eof_context: &str,
+) -> Result<(String, usize)> {
+    let mut line = String::new();
+    let read_bytes = (&mut *reader)
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)
+        .await
+        .with_context(|| format!("HTTP CONNECT: {eof_context}"))?;
+    if read_bytes == 0 {
+        bail!("HTTP CONNECT: unexpected EOF ({eof_context})");
+    }
+    if read_bytes > max_bytes {
+        bail!("HTTP CONNECT: response headers exceeded size limit");
+    }
+    if !line.ends_with('\n') {
+        bail!("HTTP CONNECT: unexpected EOF before newline ({eof_context})");
+    }
+    Ok((line, read_bytes))
+}
+
 async fn do_connect(
     stream: TcpStream,
     target: &ProxyTarget,
     auth: Option<&(String, String)>,
 ) -> Result<ProxyStream> {
+    validate_connect_target(target)?;
     let target_str = target.to_string();
 
     // ── Build request ─────────────────────────────────────────────────────────
@@ -76,11 +112,8 @@ async fn do_connect(
 
     // ── Read status line ──────────────────────────────────────────────────────
     // e.g. "HTTP/1.1 200 Connection established\r\n"
-    let mut status_line = String::new();
-    buf_stream
-        .read_line(&mut status_line)
-        .await
-        .context("HTTP CONNECT: read status line")?;
+    let (status_line, mut total_header_bytes) =
+        read_bounded_line(&mut buf_stream, MAX_RESPONSE_HEADER_BYTES, "read status line").await?;
 
     let status_line = status_line.trim_end_matches(['\r', '\n']);
 
@@ -99,12 +132,19 @@ async fn do_connect(
 
     // ── Drain remaining response headers ─────────────────────────────────────
     // Headers end at the first blank line.
+    let mut header_lines = 0usize;
     loop {
-        let mut line = String::new();
-        buf_stream
-            .read_line(&mut line)
-            .await
-            .context("HTTP CONNECT: read header line")?;
+        let remaining = MAX_RESPONSE_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            bail!("HTTP CONNECT: response headers exceeded size limit");
+        }
+        let (line, read_bytes) =
+            read_bounded_line(&mut buf_stream, remaining, "read header line").await?;
+        total_header_bytes += read_bytes;
+        header_lines += 1;
+        if header_lines > MAX_RESPONSE_HEADER_LINES {
+            bail!("HTTP CONNECT: response headers exceeded size limit");
+        }
 
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -264,5 +304,99 @@ mod tests {
     fn parse_status_code_err() {
         assert!(parse_status_code("GARBAGE").is_err());
         assert!(parse_status_code("HTTP/1.1 abc reason").is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_crlf_in_target_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let target = ProxyTarget::Domain {
+            host: "evil.test\r\nX-Injected: 1".into(),
+            port: 80,
+        };
+        assert!(do_connect(client, &target, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_eof_before_headers_complete() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let (mut server, _) = server.unwrap();
+        server.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        drop(server);
+        let target = ProxyTarget::Domain {
+            host: "example.test".into(),
+            port: 80,
+        };
+        assert!(do_connect(client.unwrap(), &target, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let (mut server, _) = server.unwrap();
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n",
+            "a".repeat(MAX_RESPONSE_HEADER_BYTES + 1)
+        );
+        server.write_all(big.as_bytes()).await.unwrap();
+        let target = ProxyTarget::Domain {
+            host: "example.test".into(),
+            port: 80,
+        };
+        assert!(do_connect(client.unwrap(), &target, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_unterminated_oversized_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let (mut server, _) = server.unwrap();
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nX-Big: {}",
+            "a".repeat(MAX_RESPONSE_HEADER_BYTES + 128)
+        );
+        server.write_all(big.as_bytes()).await.unwrap();
+        let target = ProxyTarget::Domain {
+            host: "example.test".into(),
+            port: 80,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            do_connect(client.unwrap(), &target, None),
+        )
+        .await
+        .expect("do_connect must reject oversized unterminated line before EOF or timeout");
+        assert!(result.is_err());
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn rejects_lone_cr_eof_in_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let (mut server, _) = server.unwrap();
+        server.write_all(b"HTTP/1.1 200 OK\r\n\r").await.unwrap();
+        drop(server);
+        let target = ProxyTarget::Domain {
+            host: "example.test".into(),
+            port: 80,
+        };
+        assert!(do_connect(client.unwrap(), &target, None).await.is_err());
     }
 }

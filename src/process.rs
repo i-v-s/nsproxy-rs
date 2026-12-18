@@ -82,6 +82,9 @@ fn set_child_subreaper() -> Result<()> {
 fn wait_for_command_tree(command_pid: Pid, signals: &SigSet) -> Result<i32> {
     let mut command_exit_code = None;
     let mut termination: Option<(Signal, Instant)> = None;
+    let mut need_signal = false;
+    let mut kill_backoff = Duration::from_millis(100);
+    let mut next_kill_at: Option<Instant> = None;
 
     loop {
         loop {
@@ -107,19 +110,33 @@ fn wait_for_command_tree(command_pid: Pid, signals: &SigSet) -> Result<i32> {
         }
 
         let timeout = if let Some((signal, deadline)) = termination {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let signal = if remaining.is_zero() {
-                Signal::SIGKILL
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                let due = next_kill_at.is_none_or(|at| now >= at);
+                if due {
+                    let had_eperm = signal_descendants(getpid(), Signal::SIGKILL)?;
+                    need_signal = false;
+                    if had_eperm {
+                        kill_backoff = (kill_backoff * 2).min(Duration::from_secs(1));
+                    } else {
+                        kill_backoff = Duration::from_millis(100);
+                    }
+                    next_kill_at = Some(now + kill_backoff);
+                }
+                Some(
+                    next_kill_at
+                        .unwrap()
+                        .saturating_duration_since(Instant::now()),
+                )
             } else {
-                signal
-            };
-            signal_descendants(getpid(), signal)?;
-            // Keep the reaper alive until every descendant has been collected.
-            Some(if remaining.is_zero() {
-                Duration::from_millis(100)
-            } else {
-                remaining
-            })
+                if need_signal {
+                    let _ = signal_descendants(getpid(), signal)?;
+                    need_signal = false;
+                }
+                // Keep the reaper alive until every descendant has been collected.
+                Some(remaining)
+            }
         } else {
             None
         };
@@ -149,27 +166,53 @@ fn wait_for_command_tree(command_pid: Pid, signals: &SigSet) -> Result<i32> {
             let (last_signal, _) =
                 termination.get_or_insert((signal, Instant::now() + TERMINATION_GRACE));
             *last_signal = signal;
+            need_signal = true;
+        } else if termination.is_some() {
+            // Re-scan during the grace window so descendants adopted when a
+            // parent exits still receive the termination signal before SIGKILL.
+            need_signal = true;
         }
     }
 }
 
 /// Include children in other process groups or sessions, and children forked
 /// by any thread. The subreaper adopts descendants when their parents exit.
-fn signal_descendants(root: Pid, signal: Signal) -> Result<()> {
+fn signal_descendants(root: Pid, signal: Signal) -> Result<bool> {
     let mut pending = vec![root];
     let mut descendants = Vec::new();
     let mut seen = HashSet::from([root]);
+    let mut had_eperm = false;
     while let Some(pid) = pending.pop() {
         let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
             Ok(tasks) => tasks,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    had_eperm = true;
+                }
+                continue;
+            }
             Err(error) => return Err(error).context("list managed process threads"),
         };
         for task in tasks {
             let path = task?.path().join("children");
             let children = match std::fs::read_to_string(path) {
                 Ok(children) => children,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        had_eperm = true;
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error).context("list managed child processes"),
             };
             for child in children.split_whitespace() {
@@ -183,14 +226,21 @@ fn signal_descendants(root: Pid, signal: Signal) -> Result<()> {
     }
     // Signal children before their parents to reduce reparenting races.
     for pid in descendants.into_iter().rev() {
-        forward_signal(pid, signal)?;
+        match kill(pid, signal) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(Errno::EPERM) => had_eperm = true,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("send {signal} to managed process {pid}"));
+            }
+        }
     }
-    Ok(())
+    Ok(had_eperm)
 }
 
 pub fn forward_signal(pid: Pid, signal: Signal) -> Result<()> {
     match kill(pid, signal) {
-        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Ok(()) | Err(Errno::ESRCH | Errno::EPERM) => Ok(()),
         Err(error) => Err(error).with_context(|| format!("send {signal} to managed process {pid}")),
     }
 }
